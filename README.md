@@ -40,6 +40,7 @@ The tap requires the following configuration:
 - `start_date` (optional): Start date for incremental replication, defaults to "2000-01-01T00:00:00.000Z"
 - `limit` (optional): Number of records per page, defaults to 50
 - `fetch_parallelism` (optional): Parallel API page workers for **invoices** and **suppliers**, defaults to 15
+- `invoice_batch_size` (optional): **Invoices only** — how many invoices to fetch and zip together per round, defaults to 100. Each round uses full API pages only, so with the default `limit` of 50 you get 100 invoices per round (two pages), not an arbitrary count in between.
 - `invoice_download_parallelism` (optional): Parallel workers for invoice scan/attachment downloads, defaults to 15
 
 ## Streams

@@ -38,6 +38,22 @@ class TapCoupa(Tap):
             description="Parallel API page workers for incremental streams (invoices, suppliers).",
         ),
         th.Property(
+            "invoice_batch_size",
+            th.IntegerType,
+            default=100,
+            description=(
+                "Invoices only: target records per parallel API page batch and per "
+                "invoice_scans / invoice_attachments zip pass (default 100). "
+                "Batches are rounded down to whole pages of size limit."
+            ),
+        ),
+        th.Property(
+            "invoice_download_parallelism",
+            th.IntegerType,
+            default=15,
+            description="Invoices only: parallel workers when downloading scan PDFs and attachments per batch.",
+        ),
+        th.Property(
             "invoice_fetch_parallelism",
             th.IntegerType,
             description="Deprecated alias for fetch_parallelism (invoices only backward compat).",

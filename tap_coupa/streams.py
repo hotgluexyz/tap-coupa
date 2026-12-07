@@ -796,11 +796,17 @@ class InvoicesStream(CoupaStream):
         return self.config.get("fetch_parallelism") or self.config.get(
             "invoice_fetch_parallelism", 15
         )
+
+    def _parallel_batch_size(self) -> int:
+        """Records per API page batch and per scan/attachment zip pass."""
+        return self.config.get("invoice_batch_size", 100)
+
     def get_records(self, context: Optional[dict]) -> Iterable[dict]:
-        """Parallel page fetch (from CoupaStream) plus batch scan/attachment zip downloads."""
+        """Parallel page fetch, batch scan/attachment zips; shrink each batch while yielding."""
         for batch_records in self._iter_parallel_batches(context):
             self._annotate_batch_zip_fields(batch_records)
-            yield from batch_records
+            while batch_records:
+                yield batch_records.pop(0)
 
 
 
