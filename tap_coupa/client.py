@@ -21,8 +21,8 @@ from tap_coupa.selected_filters import parse_coupa_selected_filters
 
 logging.getLogger("backoff").setLevel(logging.CRITICAL)
 
-# Batch size for parallel invoice page fetches (and zip batch granularity).
-BATCH_SIZE = 1000
+# Default records per parallel page batch. For suppliers and other streams. Invoice stream has a config option.
+_DEFAULT_PARALLEL_BATCH_SIZE = 1000
 
 
 class RetriableInvalidCredentialsError(RetriableAPIError, InvalidCredentialsError):
@@ -318,6 +318,10 @@ class CoupaStream(RESTStream):
         """Parallel workers for paginated API fetches (invoices, suppliers, etc.)."""
         return self.config.get("fetch_parallelism", 15)
 
+    def _parallel_batch_size(self) -> int:
+        """Target record count per parallel page batch before yielding."""
+        return _DEFAULT_PARALLEL_BATCH_SIZE
+
     def _fetch_one_page(
         self, context: Optional[dict], page_token: Optional[Any]
     ) -> Tuple[Optional[Any], List[dict], Optional[Any]]:
@@ -379,7 +383,7 @@ class CoupaStream(RESTStream):
         """Fetch paginated records in parallel batches using fixed query params."""
         max_workers = self._fetch_parallelism()
         limit = self.config.get("limit", 50)
-        pages_per_batch = max(1, BATCH_SIZE // limit)
+        pages_per_batch = max(1, self._parallel_batch_size() // limit)
         batch_index = 0
 
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -433,7 +437,7 @@ class CoupaStream(RESTStream):
         """Fetch paginated records in parallel batches (same pattern as invoices)."""
         max_workers = self._fetch_parallelism()
         limit = self.config.get("limit", 50)
-        pages_per_batch = max(1, BATCH_SIZE // limit)
+        pages_per_batch = max(1, self._parallel_batch_size() // limit)
         resume_from_offset = self.config.get("resume_from_offset")
         if resume_from_offset is not None and resume_from_offset > 0 and self.name == "invoices":
             page_index = resume_from_offset // limit
