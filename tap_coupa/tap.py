@@ -42,8 +42,9 @@ class TapCoupa(Tap):
             th.IntegerType,
             default=100,
             description=(
-                "Invoices only: records per parallel API page batch and per "
-                "invoice_scans / invoice_attachments zip pass (default 100)."
+                "Invoices only: target records per parallel API page batch and per "
+                "invoice_scans / invoice_attachments zip pass (default 100). "
+                "Batches are rounded down to whole pages of size limit."
             ),
         ),
         th.Property(

@@ -429,6 +429,7 @@ class CoupaStream(RESTStream):
                     len(batch_records),
                 )
                 yield batch_records
+                results.clear()
                 if done:
                     break
                 batch_index += 1
@@ -499,6 +500,7 @@ class CoupaStream(RESTStream):
                     batch_record_count,
                 )
                 yield batch_records
+                results.clear()
                 if done:
                     break
                 batch_index += 1
