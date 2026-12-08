@@ -14,6 +14,12 @@ import requests
 
 from hotglue_singer_sdk import typing as th  # JSON Schema typing helpers
 
+from tap_coupa.batch_diagnostics import (
+    flush_diagnostic_logs,
+    invoice_batch_payload_stats,
+    memory_sample,
+    merge_download_stats,
+)
 from tap_coupa.client import CoupaStream
 
 logger = logging.getLogger(__name__)
@@ -627,7 +633,10 @@ class InvoicesStream(CoupaStream):
             return None
 
     def _run_scans_zip(
-        self, invoice_ids: list, id_to_image_scan: dict,
+        self,
+        invoice_ids: list,
+        id_to_image_scan: dict,
+        diag: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, Set[int]]:
         """Download scans in parallel into one batch zip.
 
@@ -667,6 +676,8 @@ class InvoicesStream(CoupaStream):
                 write_queue.put((f"{inv_id}/{file_name}", content))
                 with scan_id_lock:
                     invoice_ids_with_scan.add(inv_id)
+                    if diag is not None:
+                        merge_download_stats(diag, "scan", len(content))
 
         dl_workers = self.config.get("invoice_download_parallelism", 15)
         logger.info(
@@ -686,15 +697,21 @@ class InvoicesStream(CoupaStream):
             if zip_path.exists():
                 zip_path.unlink()
             logger.info("No invoice scans in batch, skipping zip.")
+            if diag is not None:
+                diag["scan_zip_bytes"] = 0
             return "", set()
         logger.info(
             "Created invoice_scans zip with %s file(s): %s",
             files_written[0],
             zip_path,
         )
+        if diag is not None:
+            diag["scan_zip_bytes"] = zip_path.stat().st_size
         return zip_path.name, invoice_ids_with_scan
 
-    def _run_attachments_zip(self, items: list) -> Tuple[str, Set[int]]:
+    def _run_attachments_zip(
+        self, items: list, diag: Optional[Dict[str, Any]] = None
+    ) -> Tuple[str, Set[int]]:
         """Download attachments in parallel into one batch zip.
 
         Returns (zip basename or "", set of invoice ids that had at least one attachment written).
@@ -736,6 +753,8 @@ class InvoicesStream(CoupaStream):
                 write_queue.put((f"{inv_id}/{att_id}_{file_name}", content))
                 with att_id_lock:
                     invoice_ids_with_attachment.add(inv_id)
+                    if diag is not None:
+                        merge_download_stats(diag, "attachment", len(content))
 
         dl_workers = self.config.get("invoice_download_parallelism", 15)
         logger.info(
@@ -755,15 +774,21 @@ class InvoicesStream(CoupaStream):
             if zip_path.exists():
                 zip_path.unlink()
             logger.info("No invoice attachments in batch, skipping zip.")
+            if diag is not None:
+                diag["attachment_zip_bytes"] = 0
             return "", set()
         logger.info(
             "Created invoice_attachments zip with %s file(s): %s",
             files_written[0],
             zip_path,
         )
+        if diag is not None:
+            diag["attachment_zip_bytes"] = zip_path.stat().st_size
         return zip_path.name, invoice_ids_with_attachment
 
-    def _annotate_batch_zip_fields(self, batch_records: list) -> None:
+    def _annotate_batch_zip_fields(
+        self, batch_records: list, diag: Optional[Dict[str, Any]] = None
+    ) -> None:
         """Set invoice_scan_zip / invoice_attachment_zip before records are emitted (get_records STEP 4).
 
         Only invoices with at least one successful scan (resp. attachment) byte in the batch
@@ -774,13 +799,15 @@ class InvoicesStream(CoupaStream):
         )
         # STEP 4a: batch scan zip + which invoice ids had a scan file written
         scan_zip, scan_ok_ids = (
-            self._run_scans_zip(invoice_ids, id_to_image_scan)
+            self._run_scans_zip(invoice_ids, id_to_image_scan, diag=diag)
             if invoice_ids
             else ("", set())
         )
         # STEP 4b: batch attachment zip + which invoice ids had ≥1 attachment file written
         att_zip, att_ok_ids = (
-            self._run_attachments_zip(att_items) if att_items else ("", set())
+            self._run_attachments_zip(att_items, diag=diag)
+            if att_items
+            else ("", set())
         )
         for record in batch_records:
             if not self.stream_maps[0].get_filter_result(record):
@@ -801,12 +828,72 @@ class InvoicesStream(CoupaStream):
         """Records per API page batch and per scan/attachment zip pass."""
         return self.config.get("invoice_batch_size", 100)
 
+    def _log_batch_diagnostics(self, phase: str, payload: Dict[str, Any]) -> None:
+        """Log one diagnostics line and flush it before work that can OOM-kill the task."""
+        logger.info(
+            "Batch diagnostics %s: %s", phase, json.dumps(payload, default=str)
+        )
+        flush_diagnostic_logs()
+
     def get_records(self, context: Optional[dict]) -> Iterable[dict]:
         """Parallel page fetch, batch scan/attachment zips; shrink each batch while yielding."""
+        batch_index = 0
         for batch_records in self._iter_parallel_batches(context):
-            self._annotate_batch_zip_fields(batch_records)
+            offset_start = getattr(self, "_parallel_batch_offset_start", None)
+            offset_end = getattr(self, "_parallel_batch_offset_end", None)
+            base = {
+                "batch_index": batch_index,
+                "offset_start": offset_start,
+                "offset_end": offset_end,
+            }
+            # Payload stats run first so the pre-zip sample is the state entering downloads.
+            before = dict(base)
+            before.update(invoice_batch_payload_stats(batch_records))
+            before_mem = memory_sample()
+            before["rss_bytes_before_zips"] = before_mem["rss_bytes"]
+            before["rss_peak_bytes"] = before_mem["rss_peak_bytes"]
+            for key in ("cgroup_bytes", "cgroup_anon_bytes"):
+                if key in before_mem:
+                    before[key] = before_mem[key]
+            self._log_batch_diagnostics("before", before)
+
+            zip_diag: Dict[str, Any] = {}
+            self._annotate_batch_zip_fields(batch_records, diag=zip_diag)
+            after = dict(base)
+            after.update(zip_diag)
+            after_mem = memory_sample()
+            after["rss_bytes_after_zips"] = after_mem["rss_bytes"]
+            after["rss_peak_bytes"] = after_mem["rss_peak_bytes"]
+            after["rss_delta_bytes"] = after_mem["rss_bytes"] - before_mem["rss_bytes"]
+            after["rss_peak_delta_bytes"] = (
+                after_mem["rss_peak_bytes"] - before_mem["rss_peak_bytes"]
+            )
+            for key in ("cgroup_bytes", "cgroup_anon_bytes"):
+                if key in after_mem:
+                    after[key] = after_mem[key]
+                    if key in before_mem:
+                        after[key.replace("_bytes", "_delta_bytes")] = (
+                            after_mem[key] - before_mem[key]
+                        )
+            self._log_batch_diagnostics("after", after)
+
+            yielded = 0
             while batch_records:
                 yield batch_records.pop(0)
+                yielded += 1
+                if batch_records and yielded % 25 == 0:
+                    mid = dict(base)
+                    mid["yielded"] = yielded
+                    mid.update(memory_sample())
+                    self._log_batch_diagnostics("yielding", mid)
+
+            done = dict(base)
+            done["yielded"] = yielded
+            done_mem = memory_sample()
+            done.update(done_mem)
+            done["rss_delta_bytes"] = done_mem["rss_bytes"] - after_mem["rss_bytes"]
+            self._log_batch_diagnostics("yielded", done)
+            batch_index += 1
 
 
 
