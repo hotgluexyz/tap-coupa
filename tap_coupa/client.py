@@ -499,8 +499,6 @@ class CoupaStream(RESTStream):
                     date_str,
                     batch_record_count,
                 )
-                self._parallel_batch_offset_start = offset_start
-                self._parallel_batch_offset_end = offset_end
                 yield batch_records
                 results.clear()
                 if done:
