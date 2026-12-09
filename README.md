@@ -36,7 +36,7 @@ The tap requires the following configuration:
 - `instance_name` (required): Your Coupa instance name (e.g., "autonation-test")
 - `client_id` (required): OAuth2 client ID
 - `client_secret` (required): OAuth2 client secret
-- `scope` (optional): OAuth2 scope, defaults to "core.common.read core.invoice.read"
+- `scope` (optional): OAuth2 scope. When set, the tap merges your value with scopes required for selected catalog streams (for example `core.supplier.read` when suppliers is selected). When unset, only those required scopes are requested (`core.common.read` plus per-stream scopes for the current selection).
 - `start_date` (optional): Start date for incremental replication, defaults to "2000-01-01T00:00:00.000Z"
 - `limit` (optional): Number of records per page, defaults to 50
 - `fetch_parallelism` (optional): Parallel API page workers for **invoices** and **suppliers**, defaults to 15

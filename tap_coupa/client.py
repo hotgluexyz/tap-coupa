@@ -1,8 +1,6 @@
 """REST client handling, including CoupaStream base class."""
 
 import logging
-import threading
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -17,94 +15,13 @@ from hotglue_singer_sdk.exceptions import RetriableAPIError
 from hotglue_singer_sdk.tap_base import InvalidCredentialsError
 from http.client import RemoteDisconnected
 from requests.exceptions import ChunkedEncodingError
+from tap_coupa.auth import CoupaOAuthAuthenticator, format_forbidden_api_error
 from tap_coupa.selected_filters import parse_coupa_selected_filters
 
 logging.getLogger("backoff").setLevel(logging.CRITICAL)
 
 # Default records per parallel page batch. For suppliers and other streams. Invoice stream has a config option.
 _DEFAULT_PARALLEL_BATCH_SIZE = 1000
-
-
-class RetriableInvalidCredentialsError(RetriableAPIError, InvalidCredentialsError):
-    pass
-
-
-class OAuth2Authenticator:
-    """OAuth2 authenticator for Coupa API using client credentials flow."""
-
-    def __init__(self, instance_name: str, client_id: str, client_secret: str, scope: str):
-        if not client_id or not client_secret:
-            raise InvalidCredentialsError("client_id and client_secret are required")
-        self.instance_name = instance_name
-        self.client_id = client_id
-        self.client_secret = client_secret
-        self.scope = scope
-        self.token_url = f"https://{instance_name}.coupahost.com/oauth2/token"
-        self._access_token = None
-        self._token_expires_at = None
-        self._token_lock = threading.Lock()
-
-    def _token_is_valid(self) -> bool:
-        return bool(
-            self._access_token
-            and self._token_expires_at
-            and time.time() < self._token_expires_at - 60
-        )
-
-    def get_access_token(self) -> str:
-        """Get access token, refreshing if necessary.
-
-        Parallel page workers share this authenticator; the lock serializes
-        check-and-refresh so only one token request is issued at a time.
-        """
-        if self._token_is_valid():
-            return self._access_token
-
-        with self._token_lock:
-            if self._token_is_valid():
-                return self._access_token
-
-            headers = {
-                "Content-Type": "application/x-www-form-urlencoded"
-            }
-            payload = {
-                "client_id": self.client_id,
-                "grant_type": "client_credentials",
-                "scope": self.scope,
-                "client_secret": self.client_secret,
-            }
-
-            try:
-                response = requests.post(
-                    self.token_url, headers=headers, data=payload, timeout=30
-                )
-            except Exception as e:
-                logging.error(f"Exception during token request: {e}")
-                raise InvalidCredentialsError(
-                    f"Exception during OAuth2 token request: {e}"
-                ) from e
-
-            if response.status_code != 200:
-                raise InvalidCredentialsError(
-                    f"Failed to get OAuth2 token: {response.status_code} {response.text}"
-                )
-
-            token_data = response.json()
-            self._access_token = token_data["access_token"]
-            expires_in = token_data.get("expires_in", 3600)
-            self._token_expires_at = time.time() + expires_in
-
-            return self._access_token
-
-    def authenticate_request(self, request: requests.PreparedRequest) -> None:
-        """Authenticate the request by adding Bearer token to headers."""
-        token = self.get_access_token()
-        request.headers["Authorization"] = f"Bearer {token}"
-
-    @property
-    def auth_headers(self) -> Dict[str, str]:
-        """Return authorization headers."""
-        return {"Authorization": f"Bearer {self.get_access_token()}"}
 
 
 class CoupaStream(RESTStream):
@@ -124,7 +41,7 @@ class CoupaStream(RESTStream):
         )
         self.requests_session.mount('https://', adapter)
         self.requests_session.mount('http://', adapter)
-        self._authenticator: Optional[OAuth2Authenticator] = None
+        self._authenticator: Optional[CoupaOAuthAuthenticator] = None
 
     def setup_selected_filters(self) -> None:
         """Parse selected-filters for this stream into ``_custom_filters`` (query param dict).
@@ -154,19 +71,10 @@ class CoupaStream(RESTStream):
         return f"https://{instance_name}.coupahost.com/api/"
 
     @property
-    def authenticator(self) -> OAuth2Authenticator:
-        """Return the stream-scoped OAuth2 authenticator (shared across parallel workers)."""
+    def authenticator(self) -> CoupaOAuthAuthenticator:
+        """Return the tap OAuth2 authenticator (SDK singleton, shared across streams)."""
         if self._authenticator is None:
-            # Support both 'scope' and 'related_scopes' for backward compatibility
-            scope = self.config.get("scope") or self.config.get(
-                "related_scopes", "core.common.read core.invoice.read"
-            )
-            self._authenticator = OAuth2Authenticator(
-                instance_name=self.config["instance_name"],
-                client_id=self.config["client_id"],
-                client_secret=self.config["client_secret"],
-                scope=scope,
-            )
+            self._authenticator = CoupaOAuthAuthenticator.create_for_stream(self)
         return self._authenticator
 
     def get_url_params(
@@ -256,14 +164,25 @@ class CoupaStream(RESTStream):
             raise InvalidCredentialsError(
                 f"Unauthorized: {response.status_code} {response.reason} at {self.path}"
             )
-        elif 500 <= response.status_code < 600 or response.status_code in [429, 403, 104]:
+        elif response.status_code == 403:
+            scope_used = self.authenticator.oauth_scopes or ""
+            msg = format_forbidden_api_error(
+                response.status_code,
+                response.reason,
+                self.path,
+                response.request.url,
+                body,
+                scope_used,
+            )
+            raise InvalidCredentialsError(msg)
+        elif 500 <= response.status_code < 600 or response.status_code in [429, 104]:
             msg = (
                 f"{response.status_code} Server Error: "
                 f"{response.reason} for path: {self.path} "
                 f"Full request url: {response.request.url} "
                 f"Response: {body}"
             )
-            raise RetriableInvalidCredentialsError(msg)
+            raise RetriableAPIError(msg)
         elif 400 <= response.status_code < 500:
             # For 404, we might want to handle it gracefully for some endpoints
             if response.status_code == 404 and hasattr(self, "handle_404"):
@@ -288,7 +207,6 @@ class CoupaStream(RESTStream):
             backoff.expo,
             (
                 RetriableAPIError,
-                RetriableInvalidCredentialsError,
                 requests.exceptions.ReadTimeout,
                 requests.exceptions.ConnectionError,
                 ProtocolError,
