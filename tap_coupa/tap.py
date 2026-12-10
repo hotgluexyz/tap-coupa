@@ -28,7 +28,14 @@ class TapCoupa(Tap):
         th.Property("instance_name", th.StringType, required=True),
         th.Property("client_id", th.StringType, required=True),
         th.Property("client_secret", th.StringType, required=True),
-        th.Property("scope", th.StringType, default="core.common.read core.invoice.read"),
+        th.Property(
+            "scope",
+            th.StringType,
+            description=(
+                "Optional OAuth2 scopes (space-separated). When omitted, the tap requests "
+                "core.common.read plus scopes for selected catalog streams only."
+            ),
+        ),
         th.Property("start_date", th.DateTimeType, default="2000-01-01T00:00:00.000Z"),
         th.Property("limit", th.IntegerType, default=50),
         th.Property(
